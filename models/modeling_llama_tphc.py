@@ -1,5 +1,6 @@
 from typing import List, Optional, Union, Callable
 
+import os
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -28,19 +29,21 @@ from .configuration_llama_tphc import MyLlamaConfig
 
 logger = logging.get_logger(f"transformers.{__name__}")
 
+from .sinkhorn_cuda import sinkhorn_knopps_cuda, warmup_sinkhorn_cuda
+from .hc_fusion_cuda import (
+    hc_pre_mix_rmsnorm,
+    hc_post_res_mix,
+    hc_pre_mix_rmsnorm_accum,
+    hc_post_res_mix_inv,
+    hc_post_res_mix_sparse_inv,
+    hc_norm_gate_proj,
+    hc_norm_gate_proj_sparse,
+    warmup_hc_fusion_cuda,
+)
+
+
 def sinkhorn_knopps(log_alpha, iters = 20):
-    dtype = log_alpha.dtype
-    log_alpha = log_alpha.float()
-
-    log_alpha = log_alpha - log_alpha.amax(dim = -2, keepdim = True).detach()
-
-    alpha = log_alpha.exp()
-
-    for _ in range(iters):
-        alpha = F.normalize(alpha, p = 1, dim = -2)
-        alpha = F.normalize(alpha, p = 1, dim = -1)
-
-    return alpha.to(dtype)
+    return sinkhorn_knopps_cuda(log_alpha, iters)
 
 
 class _TpSliceStreams(torch.autograd.Function):
@@ -246,6 +249,174 @@ class _TpCollapseExit(torch.autograd.Function):
         return grad.unsqueeze(2).expand(-1, -1, ctx.local, -1).contiguous(), None
 
 
+@torch.compiler.disable
+def _raw_all_gather_seq(x, tp, group):
+    b, s_loc, h = x.shape
+    xT = x.permute(1, 0, 2).contiguous()                             # (s_loc, b, h)
+    outT = torch.empty(s_loc * tp, b, h, device=x.device, dtype=x.dtype)
+    dist.all_gather_into_tensor(outT, xT, group=group)
+    return outT.permute(1, 0, 2).contiguous()                        # (b, s, h)
+
+
+class _TpSliceSeq(torch.autograd.Function):
+    """Sequence-dim (dim 1) scatter for TP+SP entry: keep this rank's s/tp
+    token slice (zero comm in forward). Backward all-gathers the per-rank
+    sequence gradient slices so replicated embed_tokens gets the full grad."""
+
+    @staticmethod
+    def forward(ctx, x, group, rank, tp):
+        ctx.group, ctx.rank, ctx.tp = group, rank, tp
+        s_loc = x.shape[1] // tp
+        return x[:, rank * s_loc : (rank + 1) * s_loc, :].contiguous()
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _raw_all_gather_seq(grad, ctx.tp, ctx.group), None, None, None
+
+
+class _TpGatherSeq(torch.autograd.Function):
+    """Sequence-dim (dim 1) gather for TP+SP exit: all-gather (b, s/tp, h)
+    into replicated (b, s, h) before ColwiseParallel lm_head. Backward keeps
+    this rank's local sequence slice of the (already all-reduced) upstream grad."""
+
+    @staticmethod
+    def forward(ctx, x, group, rank, tp):
+        ctx.group, ctx.rank, ctx.tp = group, rank, tp
+        return _raw_all_gather_seq(x, tp, group)
+
+    @staticmethod
+    def backward(ctx, grad):
+        s_loc = grad.shape[1] // ctx.tp
+        r = ctx.rank
+        return grad[:, r * s_loc : (r + 1) * s_loc, :].contiguous(), None, None, None
+
+
+@torch.compiler.disable
+def _a2a_group_to_seq(x, group, tp):
+    """G-first zero-copy AllToAll: (G, b, s_loc, h) -> (b, tp * s_loc, G // tp, h).
+    Decorated at the outer boundary so Dynamo emits a single graph break per
+    collective (no tiny permute subgraphs or empty CUDA graphs). Input reshape
+    is always zero-copy; output view is zero-copy when b == 1 and g_l == 1."""
+    G, b, s_loc, h = x.shape
+    g_l = G // tp
+    inp = x.contiguous().reshape(tp, -1)
+    out = torch.empty_like(inp)
+    dist.all_to_all_single(out, inp, group=group)
+    return out.view(tp, g_l, b, s_loc, h).permute(2, 0, 3, 1, 4).reshape(b, tp * s_loc, g_l, h)
+
+
+@torch.compiler.disable
+def _a2a_seq_to_group(x, group, tp):
+    """Inverse G-first zero-copy AllToAll: (b, s, g_l, h) -> (tp * g_l, b, s // tp, h).
+    Input permute is zero-copy when b == 1 and g_l == 1; output view is always
+    zero-copy."""
+    b, s, g_l, h = x.shape
+    s_loc = s // tp
+    inp = x.view(b, tp, s_loc, g_l, h).permute(1, 3, 0, 2, 4).contiguous().reshape(tp, -1)
+    out = torch.empty_like(inp)
+    dist.all_to_all_single(out, inp, group=group)
+    return out.view(tp * g_l, b, s_loc, h)
+
+
+class _TpAllToAllGroupToSeq(torch.autograd.Function):
+    """TP+SP read collective (GHC Appendix H): dispatch (b, s/tp, G, h) ->
+    (b, s, G/tp, h) via a single AllToAll. Rank p sends group block g of its
+    local s/tp tokens to rank g and receives all tp sequence chunks of its own
+    group block p. Backward is the exact symmetric inverse AllToAll."""
+
+    @staticmethod
+    def forward(ctx, x, group, tp):
+        ctx.group, ctx.tp = group, tp
+        return _a2a_group_to_seq(x, group, tp)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _a2a_seq_to_group(grad, ctx.group, ctx.tp), None, None
+
+
+class _TpAllToAllSeqToGroup(torch.autograd.Function):
+    """TP+SP write collective (GHC Appendix H): return (b, s, G/tp, h) ->
+    (b, s/tp, G, h) via a single AllToAll. Backward is the exact inverse."""
+
+    @staticmethod
+    def forward(ctx, x, group, tp):
+        ctx.group, ctx.tp = group, tp
+        return _a2a_seq_to_group(x, group, tp)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _a2a_group_to_seq(grad, ctx.group, ctx.tp), None, None
+
+
+def _register_sp_grad_sync(params, group):
+    """Deadlock-free coalesced grad AllReduce for replicated SP parameters.
+
+    Each parameter in `params` is replicated across TP ranks but only consumes
+    a 1/tp slice of tokens (or groups), so its backward gradient is a partial
+    sum. The first hook firing during `.backward()` schedules a single final
+    autograd callback via `Variable._execution_engine.queue_callback` that runs
+    once ALL backward collectives have finished on every rank, flattening all
+    SP grads by dtype into ONE `dist.all_reduce` per dtype.
+    """
+    by_dtype = {}
+    for p in params:
+        if not p.requires_grad or getattr(p, "_partial_grad_sync", None) is not None:
+            continue
+        by_dtype.setdefault(p.dtype, []).append(p)
+    if not by_dtype:
+        return None
+    state = {"scheduled": False, "defer": False}
+
+    def _final_sync():
+        state["scheduled"] = False
+        for _, plist in by_dtype.items():
+            grads = [q.grad for q in plist if q.grad is not None]
+            if not grads:
+                continue
+            flat = torch.cat([g.reshape(-1) for g in grads])
+            dist.all_reduce(flat, group=group)
+            offset = 0
+            for g in grads:
+                n = g.numel()
+                g.copy_(flat[offset : offset + n].view_as(g))
+                offset += n
+
+    state["sync"] = _final_sync
+
+    def _hook(_p):
+        if state["defer"]:
+            return
+        if not state["scheduled"]:
+            state["scheduled"] = True
+            torch.autograd.Variable._execution_engine.queue_callback(_final_sync)
+
+    for plist in by_dtype.values():
+        for p in plist:
+            p._partial_grad_sync = p.register_post_accumulate_grad_hook(_hook)
+    return state
+
+
+class _BatchedLinearGFFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        out = torch.bmm(x, weight.transpose(-1, -2))
+        if bias is not None:
+            out = out + bias.unsqueeze(1)
+        ctx.has_bias = bias is not None
+        ctx.save_for_backward(x, weight)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, weight = ctx.saved_tensors
+        dy = grad_out.contiguous()
+        d_x = torch.bmm(dy, weight) if ctx.needs_input_grad[0] else None
+        # Directly in contiguous (G, out, in) layout -> eliminates AccumulateGrad transpose copy!
+        d_w = torch.bmm(dy.transpose(1, 2), x) if ctx.needs_input_grad[1] else None
+        d_b = dy.sum(dim=1) if (ctx.has_bias and ctx.needs_input_grad[2]) else None
+        return d_x, d_w, d_b
+
+
 class BatchedLinear(nn.Linear):
     r"""Similar to `torch.nn.Linear` but supports batched weights and biases.
 
@@ -286,9 +457,12 @@ class BatchedLinear(nn.Linear):
         self._tp_slice_input = False
         self._tp_gather_output = False
         self._tp_stream_size = None
+        self._tp_local_only = False
+        self._group_first = False
+        self._tp_local_batch = None
 
     def tp_shard(self, mesh, *, slice_input: bool = False, gather_output: bool = False,
-                 stream_size: Optional[int] = None) -> None:
+                 stream_size: Optional[int] = None, local_only: bool = False) -> None:
         """Shard this module's batch dim (the stream dim) across a 1-D TP mesh.
 
         weight/bias (B, ...) are distributed as Shard(0): each rank holds
@@ -302,12 +476,13 @@ class BatchedLinear(nn.Linear):
                           all-gathers the input gradient).
           gather_output : the module returns the FULL (..., B, out) tensor by
                           all-gathering the local streams (backward slices).
+          local_only    : store the local shard as a plain nn.Parameter (no
+                          DTensor). When B/tp == 1, squeezes the batch dim and
+                          runs standard 2D F.linear instead of batch=1 bmm.
 
         `stream_size` overrides the sliced dim's size when the input's stream
         dim differs from `batch_size` (unused for the standard modules).
         """
-        from torch.distributed.tensor import Shard, distribute_tensor
-
         if self.batch_size % mesh.size() != 0:
             raise ValueError(
                 f"BatchedLinear batch_size ({self.batch_size}) must be divisible "
@@ -317,9 +492,51 @@ class BatchedLinear(nn.Linear):
         self._tp_slice_input = slice_input
         self._tp_gather_output = gather_output
         self._tp_stream_size = stream_size if stream_size is not None else self.batch_size
+        self._tp_local_only = local_only
+        if local_only:
+            tp = mesh.size()
+            rank = dist.get_rank(mesh.get_group())
+            local_b = self.batch_size // tp
+            lo = rank * local_b
+            hi = lo + local_b
+            self._tp_local_batch = local_b
+            w = self.weight.data[lo] if local_b == 1 else self.weight.data[lo:hi]
+            self.weight = nn.Parameter(
+                w.detach().clone().contiguous(),
+                requires_grad=self.weight.requires_grad,
+            )
+            if self.bias is not None:
+                b = self.bias.data[lo] if local_b == 1 else self.bias.data[lo:hi]
+                self.bias = nn.Parameter(
+                    b.detach().clone().contiguous(),
+                    requires_grad=self.bias.requires_grad,
+                )
+            return
+
+        from torch.distributed.tensor import Shard, distribute_tensor
+
         self.weight = nn.Parameter(distribute_tensor(self.weight.data, mesh, [Shard(0)]))
         if self.bias is not None:
             self.bias = nn.Parameter(distribute_tensor(self.bias.data, mesh, [Shard(0)]))
+
+    def _tp_forward_local(self, input: torch.Tensor) -> torch.Tensor:
+        if self._tp_slice_input:
+            group = self._tp_mesh.get_group()
+            rank = dist.get_rank(group)
+            local = self._tp_stream_size // self._tp_mesh.size()
+            input = _TpSliceStreams.apply(input, group, rank, local)
+        if self._tp_local_batch == 1:
+            out = F.linear(input.squeeze(-2), self.weight, self.bias).unsqueeze(-2)
+        else:
+            *other, g_l, _ = input.shape
+            x = input.reshape(-1, g_l, self.in_features).transpose(0, 1)  # (G_l, T, in)
+            result = _BatchedLinearGFFn.apply(x, self.weight, self.bias)  # (G_l, T, out)
+            out = result.transpose(0, 1).reshape(*other, g_l, self.out_features)
+        if self._tp_gather_output:
+            group = self._tp_mesh.get_group()
+            rank = dist.get_rank(group)
+            out = _TpGatherStreams.apply(out, group, rank, self._tp_local_batch)
+        return out
 
     def _tp_forward(self, input: torch.Tensor) -> torch.Tensor:
         from torch.distributed.tensor import DTensor, Shard
@@ -350,13 +567,18 @@ class BatchedLinear(nn.Linear):
         `torch.bmm` with transposed views (no explicit permute/contiguous) for
         1) better performance, 2) tensor parallelism compatibility.
         """
+        if self._tp_local_only:
+            return self._tp_forward_local(input)
         if self._tp_mesh is not None:
             return self._tp_forward(input)
+        if self._group_first:
+            g, *other, _ = input.shape
+            x = input.reshape(g, -1, self.in_features)
+            result = _BatchedLinearGFFn.apply(x, self.weight, self.bias)
+            return result.reshape(g, *other, self.out_features)
         *other, _, _ = input.shape
         x = input.reshape(-1, self.batch_size, self.in_features).transpose(0, 1)  # (G, T, in)
-        result = torch.bmm(x, self.weight.transpose(-1, -2))                       # (G, T, out)
-        if self.bias is not None:
-            result = result + self.bias.unsqueeze(1)                               # (G, 1, out)
+        result = _BatchedLinearGFFn.apply(x, self.weight, self.bias)               # (G, T, out)
         return result.transpose(0, 1).reshape(*other, self.batch_size, self.out_features)
 
     def extra_repr(self) -> str:
@@ -378,7 +600,8 @@ class GroupedLlamaMLP(LlamaMLP):
         gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
         return self.down_proj(self.act_fn(gate) * up)
 
-    def tp_shard(self, mesh, slice_input: bool = True, gather_output: bool = True) -> None:
+    def tp_shard(self, mesh, slice_input: bool = True, gather_output: bool = True,
+                 local_only: bool = False) -> None:
         """Stream-dim TP: gate_up slices its (full) input, down gathers its output.
 
         The SwiGLU elementwise op runs on the local streams; the only
@@ -388,8 +611,8 @@ class GroupedLlamaMLP(LlamaMLP):
         gather_output=False when the downstream PostMapping is stream-sharded
         (route C) and consumes only the local streams.
         """
-        self.gate_up_proj.tp_shard(mesh, slice_input=slice_input)
-        self.down_proj.tp_shard(mesh, gather_output=gather_output)
+        self.gate_up_proj.tp_shard(mesh, slice_input=slice_input, local_only=local_only)
+        self.down_proj.tp_shard(mesh, gather_output=gather_output, local_only=local_only)
 
 
 class GroupedLlamaAttention(LlamaAttention):
@@ -424,8 +647,10 @@ class GroupedLlamaAttention(LlamaAttention):
         # True when the upstream PreMapping is TP-sharded and already feeds
         # this rank's local fractions -> skip the forward _TpSliceStreams.
         self._tp_pre_sliced = False
+        self._group_first = False
 
-    def tp_shard(self, mesh, pre_sliced: bool = False, gather_output: bool = True) -> None:
+    def tp_shard(self, mesh, pre_sliced: bool = False, gather_output: bool = True,
+                 local_only: bool = False) -> None:
         """Stream-dim TP for the grouped attention.
 
         Each rank takes num_groups/tp COMPLETE fractions (whole q/k/v head
@@ -444,8 +669,8 @@ class GroupedLlamaAttention(LlamaAttention):
             )
         self._tp_pre_sliced = pre_sliced
         self._tp_mesh = mesh
-        self.qkv_proj.tp_shard(mesh)               # input pre-sliced by forward
-        self.o_proj.tp_shard(mesh, gather_output=gather_output)
+        self.qkv_proj.tp_shard(mesh, local_only=local_only)   # input pre-sliced by forward
+        self.o_proj.tp_shard(mesh, gather_output=gather_output, local_only=local_only)
 
     def forward(
         self,
@@ -456,6 +681,57 @@ class GroupedLlamaAttention(LlamaAttention):
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._group_first:
+            G, b, s, _ = hidden_states.shape
+            proj = self.qkv_proj(hidden_states)  # (G, b, s, q_size + 2*kv_size)
+            query_states, key_states, value_states = proj.split(
+                [self.q_size, self.kv_size, self.kv_size], dim=-1
+            )
+            cos, sin = position_embeddings
+            if (
+                attention_mask is None
+                and past_key_values is None
+                and self.config._attn_implementation == "sdpa"
+            ):
+                gb = G * b
+                q = query_states.reshape(gb, s, self.per_group_num_attention_heads, self.head_dim).transpose(1, 2)
+                k = key_states.reshape(gb, s, self.per_group_num_key_value_heads, self.head_dim).transpose(1, 2)
+                v = value_states.reshape(gb, s, self.per_group_num_key_value_heads, self.head_dim).transpose(1, 2)
+                if cos.shape[0] > 1:
+                    cos = cos.unsqueeze(0).expand(G, -1, -1, -1).reshape(gb, s, self.head_dim)
+                    sin = sin.unsqueeze(0).expand(G, -1, -1, -1).reshape(gb, s, self.head_dim)
+                q, k = apply_rotary_pos_emb(q, k, cos, sin)
+                n_kv_grp = self.per_group_num_attention_heads // self.per_group_num_key_value_heads
+                attn_output = F.scaled_dot_product_attention(
+                    q, k, v,
+                    dropout_p=0.0 if not self.training else self.attention_dropout,
+                    is_causal=(s > 1),
+                    scale=self.scaling,
+                    enable_gqa=(n_kv_grp > 1),
+                )
+                attn_output = attn_output.transpose(1, 2).reshape(G, b, s, self.q_size)
+                attn_output = self.o_proj(attn_output)
+                return attn_output, None
+            # Generic fallback (custom mask / KV cache / eager attn)
+            q = query_states.reshape(G, b, s, self.per_group_num_attention_heads, self.head_dim).permute(1, 0, 3, 2, 4).reshape(b, -1, s, self.head_dim)
+            k = key_states.reshape(G, b, s, self.per_group_num_key_value_heads, self.head_dim).permute(1, 0, 3, 2, 4).reshape(b, -1, s, self.head_dim)
+            v = value_states.reshape(G, b, s, self.per_group_num_key_value_heads, self.head_dim).permute(1, 0, 3, 2, 4).reshape(b, -1, s, self.head_dim)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+            if past_key_values is not None:
+                cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
+                k, v = past_key_values.update(k, v, self.layer_idx, cache_kwargs)
+            attention_interface: Callable = eager_attention_forward
+            if self.config._attn_implementation != "eager":
+                attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+            attn_output, attn_weights = attention_interface(
+                self, q, k, v, attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling, **kwargs,
+            )
+            attn_output = attn_output.reshape(b, s, G, self.q_size).permute(2, 0, 1, 3).contiguous()
+            attn_output = self.o_proj(attn_output)
+            return attn_output, attn_weights
+
         if self._tp_mesh is not None and not self._tp_pre_sliced:
             # Stream-dim TP: keep only this rank's fractions (whole head groups;
             # backward all-gathers so the replicated upstream sees full grads).
@@ -628,7 +904,7 @@ class PostMapping(nn.Module):
         # permutation that still materializes a full copy — skip it.
         self.identity = False
 
-    def forward(self, x: torch.Tensor, hidden_states: torch.Tensor):
+    def forward(self, x: torch.Tensor, hidden_states: torch.Tensor, group_first: bool = False):
         bsz, q_len, _ = x.size()
         # x: (b, s, N*h) → select U groups → (b, s, U*h)
         if self.identity:
@@ -639,7 +915,9 @@ class PostMapping(nn.Module):
         h = self.alpha * torch.einsum("bld,dn->bln", x_selected, self.weight).reshape(
             bsz, q_len, self.num_updates, self.num_groups) + self.bias
         h = F.sigmoid(h)
-        # hidden_states: (b, s, G, h) sublayer output → (b, s, U, h) update streams
+        # hidden_states: (G, b, s, h) when group_first else (b, s, G, h) → (b, s, U, h)
+        if group_first:
+            return torch.einsum("blmn,nbld->blmd", h, hidden_states)
         return torch.einsum("blmn,blnd->blmd", h, hidden_states)
 
 
@@ -852,6 +1130,8 @@ class GroupedLlamaDecoderLayer(LlamaDecoderLayer):
         self.layer_idx = layer_idx
         # Route-C stream sharding (set by apply_tensor_parallel): (group, rank, tp)
         self._stream_tp = None
+        # TP+SP sequence-sharded residual + AllToAll (GHC Appendix H): (group, rank, tp)
+        self._tp_sp = None
         # Route-C placement of this layer's two writes (sparse updates, N > U):
         # (attn, mlp) _StreamShardStep. None in the dense N == U regime, whose
         # fixed contiguous layout needs no indices.
@@ -1056,6 +1336,293 @@ class GroupedLlamaDecoderLayer(LlamaDecoderLayer):
         hidden_states = self._sh_post_res(g_post, g_res, hs, residual, st_mlp)
         return hidden_states
 
+    # ---------------- TP+SP: sequence-sharded residual + AllToAll (GHC Appendix H) ----------------
+
+    def _tp_sp_norm_gates(self, norm, residual, pre, post, res):
+        bsz, s_loc, N, _ = residual.shape
+        G = self.config.num_groups
+        res_flat = residual.reshape(bsz, s_loc, -1)
+        W_all = torch.cat([pre.weight, post.weight, res.weight], dim=1) * norm.weight.unsqueeze(1)
+        raw = torch.matmul(res_flat, W_all)
+        inv = torch.rsqrt(
+            res_flat.float().pow(2).mean(dim=-1, keepdim=True) + norm.variance_epsilon
+        ).to(residual.dtype)
+        raw = raw * inv
+        r_pre, r_post, r_res = raw.split([G * N, N * G, N * N], dim=-1)
+        g_pre = F.sigmoid(pre.alpha * r_pre.view(bsz, s_loc, G, N) + pre.bias)
+        g_post = F.sigmoid(post.alpha * r_post.view(bsz, s_loc, N, G) + post.bias)
+        g_res = sinkhorn_knopps(res.alpha * r_res.view(bsz, s_loc, N, N) + res.bias)
+        return g_pre, g_post, g_res
+
+    def _tp_sp_norm_gates_v3(self, norm, residual, inv_rms, gate_w, pre, post, res):
+        bsz, s_loc, N, _ = residual.shape
+        G = self.config.num_groups
+        raw, res_pass = hc_norm_gate_proj(residual, inv_rms, gate_w, norm.weight)
+        r_pre, r_post, r_res = raw.split([G * N, N * G, N * N], dim=-1)
+        g_pre = F.sigmoid(pre.alpha * r_pre.view(bsz, s_loc, G, N) + pre.bias)
+        g_post = F.sigmoid(post.alpha * r_post.view(bsz, s_loc, N, G) + post.bias)
+        g_res = sinkhorn_knopps(res.alpha * r_res.view(bsz, s_loc, N, N) + res.bias)
+        return g_pre, g_post, g_res, res_pass
+
+    def _forward_tp_sp_v3(self, hidden_states, inv_rms, next_eps,
+                          attention_mask, position_ids, past_key_values,
+                          use_cache, cache_position, position_embeddings, **kwargs):
+        group, _, tp = self._tp_sp
+        # Attention sublayer
+        g_pre, g_post, g_res, res_p0 = self._tp_sp_norm_gates_v3(
+            self.layernorm_attn, hidden_states, inv_rms, self.gate_w_attn,
+            self.pre_mapping_attn, self.post_mapping_attn, self.res_mapping_attn,
+        )
+        hs, res_p1 = hc_pre_mix_rmsnorm_accum(
+            res_p0, g_pre, self.input_layernorm.weight, self.input_layernorm.variance_epsilon, True
+        )
+        hs = _TpAllToAllGroupToSeq.apply(hs, group, tp)
+        attn_out, _ = self.self_attn(
+            hidden_states=hs,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        attn_out = _TpAllToAllSeqToGroup.apply(attn_out, group, tp)
+        hidden_states, inv_mlp = hc_post_res_mix_inv(
+            res_p1, attn_out, g_res, g_post, True, float(self.layernorm_mlp.variance_epsilon)
+        )
+
+        # MLP sublayer
+        g_pre, g_post, g_res, res_p0 = self._tp_sp_norm_gates_v3(
+            self.layernorm_mlp, hidden_states, inv_mlp, self.gate_w_mlp,
+            self.pre_mapping_mlp, self.post_mapping_mlp, self.res_mapping_mlp,
+        )
+        hs, res_p1 = hc_pre_mix_rmsnorm_accum(
+            res_p0, g_pre, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon, True
+        )
+        hs = _TpAllToAllGroupToSeq.apply(hs, group, tp)
+        hs = self.mlp(hs)
+        hs = _TpAllToAllSeqToGroup.apply(hs, group, tp)
+        hidden_states, inv_next = hc_post_res_mix_inv(
+            res_p1, hs, g_res, g_post, True, next_eps
+        )
+        return hidden_states, inv_next
+
+    def _tp_sp_norm_gates_v3_sparse(self, norm, residual, inv_rms, gate_pre_w, gate_pr_w, pre, post, res):
+        bsz, s_loc, N, _ = residual.shape
+        G = self.config.num_groups
+        u0, u1, u2, u3 = self._upd_tuple
+        raw_pre, raw_pr, res_pass = hc_norm_gate_proj_sparse(
+            residual, inv_rms, gate_pre_w, gate_pr_w, norm.weight, u0, u1, u2, u3
+        )
+        g_pre = F.sigmoid(pre.alpha * raw_pre.view(bsz, s_loc, G, N) + pre.bias)
+        r_post, r_res = raw_pr.split([16, 16], dim=-1)
+        g_post = F.sigmoid(post.alpha * r_post.view(bsz, s_loc, 4, G) + post.bias)
+        g_res = sinkhorn_knopps(res.alpha * r_res.view(bsz, s_loc, 4, 4) + res.bias)
+        return g_pre, g_post, g_res, res_pass
+
+    def _forward_tp_sp_v3_sparse(self, hidden_states, inv_rms, next_eps,
+                                 attention_mask, position_ids, past_key_values,
+                                 use_cache, cache_position, position_embeddings, **kwargs):
+        group, _, tp = self._tp_sp
+        u0, u1, u2, u3 = self._upd_tuple
+        # Attention sublayer
+        g_pre, g_post, g_res, res_p0 = self._tp_sp_norm_gates_v3_sparse(
+            self.layernorm_attn, hidden_states, inv_rms, self.gate_pre_w_attn, self.gate_pr_w_attn,
+            self.pre_mapping_attn, self.post_mapping_attn, self.res_mapping_attn,
+        )
+        hs, res_p1 = hc_pre_mix_rmsnorm_accum(
+            res_p0, g_pre, self.input_layernorm.weight, self.input_layernorm.variance_epsilon, True
+        )
+        hs = _TpAllToAllGroupToSeq.apply(hs, group, tp)
+        attn_out, _ = self.self_attn(
+            hidden_states=hs,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        attn_out = _TpAllToAllSeqToGroup.apply(attn_out, group, tp)
+        hidden_states, inv_mlp = hc_post_res_mix_sparse_inv(
+            res_p1, attn_out, g_res, g_post, True, float(self.layernorm_mlp.variance_epsilon), u0, u1, u2, u3
+        )
+
+        # MLP sublayer
+        g_pre, g_post, g_res, res_p0 = self._tp_sp_norm_gates_v3_sparse(
+            self.layernorm_mlp, hidden_states, inv_mlp, self.gate_pre_w_mlp, self.gate_pr_w_mlp,
+            self.pre_mapping_mlp, self.post_mapping_mlp, self.res_mapping_mlp,
+        )
+        hs, res_p1 = hc_pre_mix_rmsnorm_accum(
+            res_p0, g_pre, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon, True
+        )
+        hs = _TpAllToAllGroupToSeq.apply(hs, group, tp)
+        hs = self.mlp(hs)
+        hs = _TpAllToAllSeqToGroup.apply(hs, group, tp)
+        hidden_states, inv_next = hc_post_res_mix_sparse_inv(
+            res_p1, hs, g_res, g_post, True, next_eps, u0, u1, u2, u3
+        )
+        return hidden_states, inv_next
+
+    def _forward_single_gpu_v3(self, hidden_states, inv_rms, next_eps,
+                               attention_mask, position_ids, past_key_values,
+                               use_cache, cache_position, position_embeddings, **kwargs):
+        # Dense N=G=U=4 on 1 GPU (group_first=True -> zero-copy (G, b, s, h) across BatchedLinear/Attn/MLP)
+        g_pre, g_post, g_res, res_p0 = self._tp_sp_norm_gates_v3(
+            self.layernorm_attn, hidden_states, inv_rms, self.gate_w_attn,
+            self.pre_mapping_attn, self.post_mapping_attn, self.res_mapping_attn,
+        )
+        hs, res_p1 = hc_pre_mix_rmsnorm_accum(
+            res_p0, g_pre, self.input_layernorm.weight, self.input_layernorm.variance_epsilon, True
+        )
+        attn_out, _ = self.self_attn(
+            hidden_states=hs,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        hidden_states, inv_mlp = hc_post_res_mix_inv(
+            res_p1, attn_out, g_res, g_post, True, float(self.layernorm_mlp.variance_epsilon)
+        )
+
+        g_pre, g_post, g_res, res_p0 = self._tp_sp_norm_gates_v3(
+            self.layernorm_mlp, hidden_states, inv_mlp, self.gate_w_mlp,
+            self.pre_mapping_mlp, self.post_mapping_mlp, self.res_mapping_mlp,
+        )
+        hs, res_p1 = hc_pre_mix_rmsnorm_accum(
+            res_p0, g_pre, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon, True
+        )
+        hs = self.mlp(hs)
+        hidden_states, inv_next = hc_post_res_mix_inv(
+            res_p1, hs, g_res, g_post, True, next_eps
+        )
+        return hidden_states, inv_next
+
+    def _forward_single_gpu_v3_sparse(self, hidden_states, inv_rms, next_eps,
+                                      attention_mask, position_ids, past_key_values,
+                                      use_cache, cache_position, position_embeddings, **kwargs):
+        # Sparse N in {8, 16}, G=U=4 on 1 GPU (group_first=True -> zero-copy (G, b, s, h) across BatchedLinear/Attn/MLP)
+        u0, u1, u2, u3 = self._upd_tuple
+        g_pre, g_post, g_res, res_p0 = self._tp_sp_norm_gates_v3_sparse(
+            self.layernorm_attn, hidden_states, inv_rms, self.gate_pre_w_attn, self.gate_pr_w_attn,
+            self.pre_mapping_attn, self.post_mapping_attn, self.res_mapping_attn,
+        )
+        hs, res_p1 = hc_pre_mix_rmsnorm_accum(
+            res_p0, g_pre, self.input_layernorm.weight, self.input_layernorm.variance_epsilon, True
+        )
+        attn_out, _ = self.self_attn(
+            hidden_states=hs,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        hidden_states, inv_mlp = hc_post_res_mix_sparse_inv(
+            res_p1, attn_out, g_res, g_post, True, float(self.layernorm_mlp.variance_epsilon), u0, u1, u2, u3
+        )
+
+        g_pre, g_post, g_res, res_p0 = self._tp_sp_norm_gates_v3_sparse(
+            self.layernorm_mlp, hidden_states, inv_mlp, self.gate_pre_w_mlp, self.gate_pr_w_mlp,
+            self.pre_mapping_mlp, self.post_mapping_mlp, self.res_mapping_mlp,
+        )
+        hs, res_p1 = hc_pre_mix_rmsnorm_accum(
+            res_p0, g_pre, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon, True
+        )
+        hs = self.mlp(hs)
+        hidden_states, inv_next = hc_post_res_mix_sparse_inv(
+            res_p1, hs, g_res, g_post, True, next_eps, u0, u1, u2, u3
+        )
+        return hidden_states, inv_next
+
+    def _forward_tp_sp(self, hidden_states, attention_mask, position_ids,
+                       past_key_values, use_cache, cache_position,
+                       position_embeddings, **kwargs):
+        group, _, tp = self._tp_sp
+        bsz, s_loc, N, _ = hidden_states.size()
+        use_fused = (
+            self._identity_update
+            and N == 4
+            and self.config.num_groups == 4
+            and hidden_states.is_cuda
+            and os.environ.get("TPHC_DISABLE_HC_FUSION", "0") != "1"
+        )
+        if use_fused and getattr(self, "gate_w_attn", None) is not None:
+            inv_rms = torch.rsqrt(
+                hidden_states.reshape(bsz, s_loc, -1).float().pow(2).mean(dim=-1)
+                + self.layernorm_attn.variance_epsilon
+            ).detach()
+            out, _ = self._forward_tp_sp_v3(
+                hidden_states, inv_rms, 0.0, attention_mask, position_ids,
+                past_key_values, use_cache, cache_position, position_embeddings, **kwargs
+            )
+            return out
+
+        residual = hidden_states
+        if use_fused:
+            g_pre, g_post, g_res = self._tp_sp_norm_gates(
+                self.layernorm_attn, residual, self.pre_mapping_attn, self.post_mapping_attn, self.res_mapping_attn)
+            hs = hc_pre_mix_rmsnorm(
+                residual, g_pre, self.input_layernorm.weight, self.input_layernorm.variance_epsilon, True)
+        else:
+            x = self.layernorm_attn(residual.reshape(bsz, s_loc, -1))
+            hs = self.pre_mapping_attn(x, residual)
+            hs = self.input_layernorm(hs).permute(2, 0, 1, 3).contiguous()
+        hs = _TpAllToAllGroupToSeq.apply(hs, group, tp)
+        attn_out, _ = self.self_attn(
+            hidden_states=hs,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        attn_out = _TpAllToAllSeqToGroup.apply(attn_out, group, tp)
+        if use_fused:
+            hidden_states = hc_post_res_mix(residual, attn_out, g_res, g_post, True)
+        else:
+            update = self.res_mapping_attn(x, residual) + self.post_mapping_attn(x, attn_out, group_first=True)
+            if self._identity_update:
+                hidden_states = update
+            else:
+                update_full = torch.einsum("gu,bsuh->bsgh", self._scatter_mat, update)
+                mask = self._update_mask.view(1, 1, -1, 1)
+                hidden_states = residual * (1 - mask) + update_full
+
+        residual = hidden_states
+        if use_fused:
+            g_pre, g_post, g_res = self._tp_sp_norm_gates(
+                self.layernorm_mlp, residual, self.pre_mapping_mlp, self.post_mapping_mlp, self.res_mapping_mlp)
+            hs = hc_pre_mix_rmsnorm(
+                residual, g_pre, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon, True)
+        else:
+            x = self.layernorm_mlp(residual.reshape(bsz, s_loc, -1))
+            hs = self.pre_mapping_mlp(x, residual)
+            hs = self.post_attention_layernorm(hs).permute(2, 0, 1, 3).contiguous()
+        hs = _TpAllToAllGroupToSeq.apply(hs, group, tp)
+        hs = self.mlp(hs)
+        hs = _TpAllToAllSeqToGroup.apply(hs, group, tp)
+        if use_fused:
+            hidden_states = hc_post_res_mix(residual, hs, g_res, g_post, True)
+        else:
+            update = self.res_mapping_mlp(x, residual) + self.post_mapping_mlp(x, hs, group_first=True)
+            if self._identity_update:
+                hidden_states = update
+            else:
+                update_full = torch.einsum("gu,bsuh->bsgh", self._scatter_mat, update)
+                hidden_states = residual * (1 - mask) + update_full
+        return hidden_states
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1070,6 +1637,10 @@ class GroupedLlamaDecoderLayer(LlamaDecoderLayer):
         if self._stream_tp is not None:
             # route C: stream-sharded residual state — see _forward_stream_shard
             return self._forward_stream_shard(
+                hidden_states, attention_mask, position_ids, past_key_values,
+                use_cache, cache_position, position_embeddings, **kwargs)
+        if self._tp_sp is not None:
+            return self._forward_tp_sp(
                 hidden_states, attention_mask, position_ids, past_key_values,
                 use_cache, cache_position, position_embeddings, **kwargs)
         # residual = hidden_states
@@ -1131,6 +1702,8 @@ class MyLlamaModel(LlamaModel):
         )
         # Route-C stream sharding (set by apply_tensor_parallel): (group, rank, tp)
         self._stream_tp = None
+        # TP+SP sequence-sharded residual + AllToAll (GHC Appendix H): (group, rank, tp)
+        self._tp_sp = None
         # `fusion` is unused by forward (all call sites commented out) but MUST
         # stay in the module tree exactly as before: old checkpoints' optimizer
         # states were saved with these params at these indices. DDP tolerance of
@@ -1196,14 +1769,23 @@ class MyLlamaModel(LlamaModel):
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
 
-        causal_mask = create_causal_mask(
-            config=self.config,
-            input_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache_position=cache_position,
-            past_key_values=past_key_values,
-            position_ids=position_ids,
-        )
+        if (
+            attention_mask is None
+            and past_key_values is None
+            and getattr(self.config, "_attn_implementation", "sdpa") == "sdpa"
+        ):
+            # Avoid HF 4.57 materializing a 4D bool causal mask (which forces PyTorch SDPA
+            # to fall back from FlashAttention-2 to slower SM80 fmha_cutlass + repeat_kv).
+            causal_mask = None
+        else:
+            causal_mask = create_causal_mask(
+                config=self.config,
+                input_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache_position=cache_position,
+                past_key_values=past_key_values,
+                position_ids=position_ids,
+            )
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
@@ -1211,25 +1793,106 @@ class MyLlamaModel(LlamaModel):
             group, rank, tp = self._stream_tp
             hidden_states = _TpExpandEntry.apply(
                 inputs_embeds, group, self.config.num_streams // tp)
+        elif self._tp_sp is not None:
+            group, rank, tp = self._tp_sp
+            if inputs_embeds.shape[1] % tp != 0:
+                raise ValueError(
+                    f"tp_sp requires sequence length ({inputs_embeds.shape[1]}) "
+                    f"divisible by TP size ({tp})."
+                )
+            x_loc = _TpSliceSeq.apply(inputs_embeds, group, rank, tp)
+            hidden_states = x_loc[:, :, None, :].expand(
+                -1, -1, self.config.num_streams, -1
+            ).contiguous()
         else:
             hidden_states = hidden_states[:,:,None,:].expand(-1, -1, self.config.num_streams, -1).contiguous()
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
-            hidden_states = decoder_layer(
-                hidden_states,
-                attention_mask=causal_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                cache_position=cache_position,
-                position_embeddings=position_embeddings,
-                **kwargs,
-            )
+        n_layers = self.config.num_hidden_layers
+        allow_v3 = (
+            n_layers > 0
+            and hidden_states.is_cuda
+            and os.environ.get("TPHC_DISABLE_HC_FUSION", "0") != "1"
+        )
+        has_v3_dense = allow_v3 and getattr(self.layers[0], "gate_w_attn", None) is not None
+        has_v3_sparse = allow_v3 and getattr(self.layers[0], "gate_pre_w_attn", None) is not None
+        if self._tp_sp is not None and (has_v3_dense or has_v3_sparse):
+            bsz_loc, s_loc = hidden_states.shape[0], hidden_states.shape[1]
+            inv_rms = torch.rsqrt(
+                hidden_states.reshape(bsz_loc, s_loc, -1).float().pow(2).mean(dim=-1)
+                + self.layers[0].layernorm_attn.variance_epsilon
+            ).detach()
+            for idx, decoder_layer in enumerate(self.layers[:n_layers]):
+                next_eps = (
+                    float(self.layers[idx + 1].layernorm_attn.variance_epsilon)
+                    if idx + 1 < n_layers
+                    else 0.0
+                )
+                if has_v3_dense:
+                    hidden_states, inv_rms = decoder_layer._forward_tp_sp_v3(
+                        hidden_states, inv_rms, next_eps,
+                        attention_mask=causal_mask, position_ids=position_ids,
+                        past_key_values=past_key_values, use_cache=use_cache,
+                        cache_position=cache_position, position_embeddings=position_embeddings,
+                        **kwargs,
+                    )
+                else:
+                    hidden_states, inv_rms = decoder_layer._forward_tp_sp_v3_sparse(
+                        hidden_states, inv_rms, next_eps,
+                        attention_mask=causal_mask, position_ids=position_ids,
+                        past_key_values=past_key_values, use_cache=use_cache,
+                        cache_position=cache_position, position_embeddings=position_embeddings,
+                        **kwargs,
+                    )
+        elif self._stream_tp is None and self._tp_sp is None and (has_v3_dense or has_v3_sparse):
+            bsz_loc, s_loc = hidden_states.shape[0], hidden_states.shape[1]
+            inv_rms = torch.rsqrt(
+                hidden_states.reshape(bsz_loc, s_loc, -1).float().pow(2).mean(dim=-1)
+                + self.layers[0].layernorm_attn.variance_epsilon
+            ).detach()
+            for idx, decoder_layer in enumerate(self.layers[:n_layers]):
+                next_eps = (
+                    float(self.layers[idx + 1].layernorm_attn.variance_epsilon)
+                    if idx + 1 < n_layers
+                    else 0.0
+                )
+                if has_v3_dense:
+                    hidden_states, inv_rms = decoder_layer._forward_single_gpu_v3(
+                        hidden_states, inv_rms, next_eps,
+                        attention_mask=causal_mask, position_ids=position_ids,
+                        past_key_values=past_key_values, use_cache=use_cache,
+                        cache_position=cache_position, position_embeddings=position_embeddings,
+                        **kwargs,
+                    )
+                else:
+                    hidden_states, inv_rms = decoder_layer._forward_single_gpu_v3_sparse(
+                        hidden_states, inv_rms, next_eps,
+                        attention_mask=causal_mask, position_ids=position_ids,
+                        past_key_values=past_key_values, use_cache=use_cache,
+                        cache_position=cache_position, position_embeddings=position_embeddings,
+                        **kwargs,
+                    )
+        else:
+            for decoder_layer in self.layers[:n_layers]:
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    cache_position=cache_position,
+                    position_embeddings=position_embeddings,
+                    **kwargs,
+                )
         if self._stream_tp is not None:
             hidden_states = _TpCollapseExit.apply(hidden_states, self._stream_tp[0])
+            hidden_states = self.norm(hidden_states)
+        elif self._tp_sp is not None:
+            group, rank, tp = self._tp_sp
+            hidden_states = hidden_states.sum(dim=2)
+            hidden_states = self.norm(hidden_states)
+            hidden_states = _TpGatherSeq.apply(hidden_states, group, rank, tp)
         else:
             hidden_states = hidden_states.sum(dim=2)
-        # hidden_states = self.fusion(hidden_states.mT).squeeze(-1).contiguous()
-        hidden_states = self.norm(hidden_states)
+            hidden_states = self.norm(hidden_states)
         # hidden_states = self.fusion(hidden_states.mT).squeeze(-1).contiguous()
 
         return BaseModelOutputWithPast(
@@ -1312,7 +1975,69 @@ class MyLlamaForCausalLM(LlamaForCausalLM):
         )
 
 
-def apply_tensor_parallel(model, mesh, shard_pre_mapping: bool = False, shard_streams: bool = False):
+def _merge_layer_hc_gates(layer, cfg):
+    """Pre-merge gate weights for dense (N=4) or sparse (N in {8, 16}, G=U=4) TPHC layers.
+    Returns list of newly created gate parameters."""
+    new_params = []
+    if os.environ.get("TPHC_DISABLE_HC_FUSION", "0") == "1":
+        return new_params
+    N, G, U = cfg.num_streams, cfg.num_groups, cfg.num_updates
+    if layer._identity_update and N == 4 and G == 4:
+        if getattr(layer, "gate_w_attn", None) is not None:
+            return [layer.gate_w_attn, layer.gate_w_mlp]
+        for sub in ("attn", "mlp"):
+            pre_m = getattr(layer, f"pre_mapping_{sub}")
+            post_m = getattr(layer, f"post_mapping_{sub}")
+            res_m = getattr(layer, f"res_mapping_{sub}")
+            gw = nn.Parameter(
+                torch.cat([pre_m.weight, post_m.weight, res_m.weight], dim=1)
+                .t().detach().clone().contiguous()
+            )
+            setattr(layer, f"gate_w_{sub}", gw)
+            pre_m.weight = None
+            post_m.weight = None
+            res_m.weight = None
+            new_params.append(gw)
+    elif (not layer._identity_update) and N in (8, 16) and G == 4 and U == 4:
+        layer._upd_tuple = tuple(int(u) for u in layer.update_groups)
+        if getattr(layer, "gate_pre_w_attn", None) is not None:
+            return [layer.gate_pre_w_attn, layer.gate_pr_w_attn, layer.gate_pre_w_mlp, layer.gate_pr_w_mlp]
+        for sub in ("attn", "mlp"):
+            pre_m = getattr(layer, f"pre_mapping_{sub}")
+            post_m = getattr(layer, f"post_mapping_{sub}")
+            res_m = getattr(layer, f"res_mapping_{sub}")
+            gpre = nn.Parameter(pre_m.weight.t().detach().clone().contiguous())
+            gpr = nn.Parameter(
+                torch.cat([post_m.weight, res_m.weight], dim=1).t().detach().clone().contiguous()
+            )
+            setattr(layer, f"gate_pre_w_{sub}", gpre)
+            setattr(layer, f"gate_pr_w_{sub}", gpr)
+            pre_m.weight = None
+            post_m.weight = None
+            res_m.weight = None
+            new_params.extend([gpre, gpr])
+    return new_params
+
+
+def prepare_fused_hc(model):
+    """Pre-merge gate weights, enable zero-copy group-first (G, b, s, H)
+    layout on BatchedLinear/Attention, and warm up fused CUDA kernels for
+    single-GPU execution (TPHC4, TPHC8, TPHC16)."""
+    warmup_sinkhorn_cuda()
+    warmup_hc_fusion_cuda()
+    cfg = model.config
+    for layer in model.model.layers:
+        merged = _merge_layer_hc_gates(layer, cfg)
+        if merged:
+            layer.self_attn._group_first = True
+            layer.self_attn.qkv_proj._group_first = True
+            layer.self_attn.o_proj._group_first = True
+            layer.mlp.gate_up_proj._group_first = True
+            layer.mlp.down_proj._group_first = True
+    return model
+
+
+def apply_tensor_parallel(model, mesh, shard_pre_mapping: bool = False, shard_streams: bool = False, tp_sp: bool = False):
     """Tensor-parallelize an tphc-llama model over a 1-D `mesh`.
 
     This variant's backbone runs G independent streams through BatchedLinear
@@ -1355,8 +2080,7 @@ def apply_tensor_parallel(model, mesh, shard_pre_mapping: bool = False, shard_st
 
     tp_size = mesh.size()
     if tp_size == 1:
-        # single-rank mesh: nothing to shard (also avoids 1-rank DTensor bugs).
-        return model
+        return prepare_fused_hc(model)
     cfg = model.config
     if cfg.num_groups % tp_size != 0:
         raise ValueError(
@@ -1368,6 +2092,35 @@ def apply_tensor_parallel(model, mesh, shard_pre_mapping: bool = False, shard_st
             f"TP size {tp_size} must divide vocab_size ({cfg.vocab_size}) for the "
             "colwise lm_head shard."
         )
+
+    warmup_sinkhorn_cuda()
+    warmup_hc_fusion_cuda()
+    if tp_sp:
+        if shard_streams or shard_pre_mapping:
+            raise ValueError("tp_sp is mutually exclusive with shard_streams and shard_pre_mapping")
+        group = mesh.get_group()
+        rank = dist.get_rank(group)
+        tp_sp_ctx = (group, rank, tp_size)
+        model = parallelize_module(
+            model,
+            mesh,
+            {"lm_head": ColwiseParallel(output_layouts=Replicate())},
+        )
+        model.model._tp_sp = tp_sp_ctx
+        sp_params = [model.model.norm.weight]
+        for layer in model.model.layers:
+            layer._tp_sp = tp_sp_ctx
+            layer.self_attn.tp_shard(mesh, pre_sliced=True, gather_output=False, local_only=True)
+            layer.mlp.tp_shard(mesh, slice_input=False, gather_output=False, local_only=True)
+            sp_params.extend(_merge_layer_hc_gates(layer, cfg))
+            for sub in ("attn", "mlp"):
+                sp_params.extend(getattr(layer, f"layernorm_{sub}").parameters())
+                for kind in ("pre", "post", "res"):
+                    sp_params.extend(getattr(layer, f"{kind}_mapping_{sub}").parameters())
+            sp_params.extend(layer.input_layernorm.parameters())
+            sp_params.extend(layer.post_attention_layernorm.parameters())
+        model._sp_grad_sync_ctrl = _register_sp_grad_sync(sp_params, group)
+        return model
 
     if shard_streams:
         # Route C: shard the residual stream dim itself. Requires N, U and G
