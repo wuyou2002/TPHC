@@ -30,7 +30,10 @@ from itertools import chain
 from typing import Optional
 
 import datasets
-import evaluate
+try:
+    import evaluate
+except ImportError:
+    evaluate = None
 import torch
 from datasets import IterableDataset, IterableDatasetDict, load_dataset
 
@@ -152,6 +155,56 @@ class ModelArguments:
                 "This is useful for models that have special tokens at the beginning of the input."
             ),
             "choices": ["eager", "flash_attention_2", "sdpa"]
+        },
+    )
+
+    # High-performance Hopper / TP+SP runner arguments
+    use_fast_runner: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Use FastCLMTrainer backed by TwoMicrobatchTpSpRunner (multi-GPU --tp_sp) "
+                "or SingleGpuSparseTphcRunner (1-GPU TPHC4/8/16) / fused 1-GPU Llama & mHC4."
+            )
+        },
+    )
+    tp_sp: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Enable Tensor+Sequence Parallelism with TwoMicrobatchTpSpRunner (2-microbatch "
+                "overlap + Zero-SM P2P DMA + 8-bucket zero-copy SP grad sync). Implies --use_fast_runner."
+            )
+        },
+    )
+    tp_size: int = field(
+        default=0,
+        metadata={
+            "help": (
+                "Tensor-parallel group size for 2D DP x TP parallelism inside FastCLMTrainer "
+                "(0 = auto: world_size if --tp_sp else 1; dp_size = world_size // tp_size). "
+                "Implies --use_fast_runner when > 0."
+            )
+        },
+    )
+    compile_runner: bool = field(
+        default=True,
+        metadata={"help": "Enable torch.compile inside FastCLMTrainer runners (default True)."},
+    )
+    compile_mode: str = field(
+        default="default",
+        metadata={
+            "help": "torch.compile mode for FastCLMTrainer runners.",
+            "choices": ["default", "reduce-overhead", "max-autotune"],
+        },
+    )
+    full_cudagraph: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Capture the entire optimizer step (zero_grad + grad_accum fwd/bwd + TP grad clip "
+                "+ fused AdamW with live 0-D CUDA tensor LR) in one outer CUDA Graph after 2 real warmup steps."
+            )
         },
     )
 
@@ -498,11 +551,23 @@ def main():
             attn_implementation=model_args.attn_implementation,
         )
     else:
-        model = AutoModelForCausalLM.from_config(
-            config,
-            trust_remote_code=model_args.trust_remote_code,
-            attn_implementation=model_args.attn_implementation,
+        fc_dtype = (
+            getattr(torch, model_args.dtype)
+            if model_args.dtype not in ["auto", None]
+            else (torch.bfloat16 if ((model_args.use_fast_runner or model_args.tp_sp or model_args.tp_size > 0) and training_args.bf16) else None)
         )
+        fc_kwargs = {
+            "trust_remote_code": model_args.trust_remote_code,
+            "attn_implementation": model_args.attn_implementation,
+        }
+        if fc_dtype is not None:
+            fc_kwargs["dtype"] = fc_dtype
+        if (model_args.use_fast_runner or model_args.tp_sp or model_args.tp_size > 0) and torch.cuda.is_available():
+            # Fast GPU init (identical across all TP ranks via set_seed) avoids 4x fp32 CPU RAM on 8B
+            with torch.device(training_args.device):
+                model = AutoModelForCausalLM.from_config(config, **fc_kwargs)
+        else:
+            model = AutoModelForCausalLM.from_config(config, **fc_kwargs)
         n_params = sum({p.data_ptr(): p.numel() for p in model.parameters()}.values())
         logger.info(f"Training new model from scratch - Total size={n_params / 2**20:.2f}M params")
 
@@ -642,17 +707,69 @@ def main():
                 logits = logits[0]
             return logits.argmax(dim=-1)
 
-        metric = evaluate.load("accuracy", cache_dir=model_args.cache_dir)
+        if not (model_args.use_fast_runner or model_args.tp_sp or model_args.tp_size > 0):
+            metric = evaluate.load("accuracy", cache_dir=model_args.cache_dir)
 
-        def compute_metrics(eval_preds):
-            preds, labels = eval_preds
-            # preds have the same shape as the labels, after the argmax(-1) has been calculated
-            # by preprocess_logits_for_metrics but we need to shift the labels
-            labels = labels[:, 1:].reshape(-1)
-            preds = preds[:, :-1].reshape(-1)
-            return metric.compute(predictions=preds, references=labels)
+            def compute_metrics(eval_preds):
+                preds, labels = eval_preds
+                # preds have the same shape as the labels, after the argmax(-1) has been calculated
+                # by preprocess_logits_for_metrics but we need to shift the labels
+                labels = labels[:, 1:].reshape(-1)
+                preds = preds[:, :-1].reshape(-1)
+                return metric.compute(predictions=preds, references=labels)
 
-    # Initialize our Trainer
+    if model_args.use_fast_runner or model_args.tp_sp or model_args.tp_size > 0:
+        from models.fast_trainer import FastCLMTrainer
+
+        fast_trainer = FastCLMTrainer(
+            model=model,
+            training_args=training_args,
+            train_dataset=train_dataset if training_args.do_train else None,
+            eval_dataset=eval_dataset if training_args.do_eval else None,
+            tokenizer=tokenizer,
+            tp_sp=model_args.tp_sp,
+            tp_size=model_args.tp_size,
+            compile_runner=model_args.compile_runner,
+            compile_mode=model_args.compile_mode,
+            full_cudagraph=model_args.full_cudagraph,
+        )
+
+        if training_args.do_train:
+            checkpoint = None
+            if training_args.resume_from_checkpoint is not None:
+                checkpoint = training_args.resume_from_checkpoint
+            elif last_checkpoint is not None:
+                checkpoint = last_checkpoint
+            metrics = fast_trainer.train(resume_from_checkpoint=checkpoint)
+            fast_trainer.save_model()
+            max_train_samples = (
+                data_args.max_train_samples if data_args.max_train_samples is not None else len(train_dataset)
+            )
+            metrics["train_samples"] = (
+                max_train_samples if data_args.streaming else min(max_train_samples, len(train_dataset))
+            )
+            fast_trainer.save_metrics("train", metrics)
+
+        if training_args.do_eval:
+            logger.info("*** Evaluate ***")
+            metrics = fast_trainer.evaluate()
+            max_eval_samples = (
+                data_args.max_eval_samples if data_args.max_eval_samples is not None else len(eval_dataset)
+            )
+            metrics["eval_samples"] = (
+                max_eval_samples if data_args.streaming else min(max_eval_samples, len(eval_dataset))
+            )
+            fast_trainer.save_metrics("eval", metrics)
+
+        if torch.distributed.is_initialized():
+            torch.cuda.synchronize()
+            torch.distributed.barrier()
+            if model_args.compile_runner:
+                os._exit(0)
+            torch.distributed.destroy_process_group()
+        return
+
+    # Initialize our Trainer (default HF Trainer path)
     trainer = Trainer(
         model=model,
         args=training_args,

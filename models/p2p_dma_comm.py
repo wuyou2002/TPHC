@@ -20,7 +20,9 @@ All collectives execute purely on the caller's current CUDA stream with zero
 CPU synchronization and automatic ring-buffer flow control.
 """
 import ctypes
+import fcntl
 import os
+import socket
 import torch
 import torch.distributed as dist
 from torch.utils.cpp_extension import load_inline
@@ -165,6 +167,7 @@ __global__ void p2p_graph_end_reset_kernel(
 struct P2PDmaComm {
     int rank;
     int world;
+    int device_id;
     int num_slots;
     int rs_blocks;
     size_t max_bytes; // max total tensor bytes per slot (world * max_chunk_bytes)
@@ -180,10 +183,10 @@ struct P2PDmaComm {
     bool closed = false;
 
     P2PDmaComm(int rank_, int world_, int num_slots_, int64_t max_bytes_, int rs_blocks_)
-        : rank(rank_), world(world_), num_slots(num_slots_), rs_blocks(rs_blocks_),
+        : rank(rank_), world(world_), device_id(rank_), num_slots(num_slots_), rs_blocks(rs_blocks_),
           max_bytes((size_t)max_bytes_),
           peer_recv(world_, nullptr), peer_flags(world_, nullptr) {
-        CUDA_CHECK(cudaSetDevice(rank));
+        CUDA_CHECK(cudaGetDevice(&device_id));
         CUDA_CHECK(cudaMalloc(&local_recv, (size_t)num_slots * max_bytes));
         CUDA_CHECK(cudaMalloc(&local_flags, (size_t)(3 * world) * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(local_flags, 0, (size_t)(3 * world) * sizeof(uint32_t)));
@@ -206,7 +209,7 @@ struct P2PDmaComm {
     }
 
     void open_peer_handles(const std::vector<std::vector<uint8_t>>& all_h) {
-        CUDA_CHECK(cudaSetDevice(rank));
+        CUDA_CHECK(cudaSetDevice(device_id));
         for (int p = 0; p < world; ++p) {
             if (p == rank) continue;
             cudaIpcMemHandle_t h_buf, h_flg;
@@ -577,63 +580,61 @@ def _load_ext(group=None):
     global _EXT
     if _EXT is not None:
         return _EXT
-    build_dir = "/tmp/p2p_dma_comm_ext_v3"
+    build_dir = "/tmp/p2p_dma_comm_ext_v4"
     os.makedirs(build_dir, exist_ok=True)
-    rank = dist.get_rank(group) if (dist.is_initialized()) else 0
-    if rank == 0:
-        _EXT = load_inline(
-            name="p2p_dma_comm_v3",
-            cpp_sources="",
-            cuda_sources=CUDA_SRC,
-            extra_cuda_cflags=["-O3", "--use_fast_math"],
-            extra_ldflags=["-lcuda"],
-            with_cuda=True,
-            build_directory=build_dir,
-            verbose=False,
-        )
+    lock_path = os.path.join(build_dir, ".build.lock")
+    with open(lock_path, "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        try:
+            _EXT = load_inline(
+                name="p2p_dma_comm_v4",
+                cpp_sources="",
+                cuda_sources=CUDA_SRC,
+                extra_cuda_cflags=["-O3", "--use_fast_math"],
+                extra_ldflags=["-lcuda"],
+                with_cuda=True,
+                build_directory=build_dir,
+                verbose=False,
+            )
+        finally:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
     if dist.is_initialized():
         dist.barrier(group=group)
-    if rank != 0:
-        _EXT = load_inline(
-            name="p2p_dma_comm_v3",
-            cpp_sources="",
-            cuda_sources=CUDA_SRC,
-            extra_cuda_cflags=["-O3", "--use_fast_math"],
-            extra_ldflags=["-lcuda"],
-            with_cuda=True,
-            build_directory=build_dir,
-            verbose=False,
-        )
     return _EXT
 
 
 def can_use_p2p_dma(rank: int, world: int, group=None) -> bool:
-    """Check if single-node NVLink P2P IPC + stream mem ops are supported."""
+    """Check if intra-node NVLink P2P IPC + stream mem ops are supported across `group`."""
     if os.environ.get("TPHC_DISABLE_P2P_DMA", "0") == "1":
         return False
     if world < 2 or world > 8:
         return False
+    my_dev = int(torch.cuda.current_device())
+    my_host = socket.gethostname()
+    peer_info = [None] * world
+    dist.all_gather_object(peer_info, (my_host, my_dev), group=group)
+    hosts = {h for h, _ in peer_info}
+    devs = [d for _, d in peer_info]
+    if len(hosts) != 1 or len(set(devs)) != world:
+        return False
     try:
-        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", str(world)))
-        if local_world != world:
-            return False
         libcuda = ctypes.CDLL("libcuda.so.1")
         libcudart = ctypes.CDLL("libcudart.so")
         memops = ctypes.c_int(0)
-        if libcuda.cuDeviceGetAttribute(ctypes.byref(memops), 83, rank) != 0 or memops.value == 0:
+        if libcuda.cuDeviceGetAttribute(ctypes.byref(memops), 83, my_dev) != 0 or memops.value == 0:
             ok_local = 0
         else:
             ok_local = 1
-            for p in range(world):
-                if p == rank:
+            for p_dev in devs:
+                if p_dev == my_dev:
                     continue
                 can = ctypes.c_int(0)
-                if libcudart.cudaDeviceCanAccessPeer(ctypes.byref(can), rank, p) != 0 or can.value == 0:
+                if libcudart.cudaDeviceCanAccessPeer(ctypes.byref(can), my_dev, p_dev) != 0 or can.value == 0:
                     ok_local = 0
                     break
     except Exception:
         ok_local = 0
-    t = torch.tensor([ok_local], dtype=torch.int32, device=f"cuda:{rank}")
+    t = torch.tensor([ok_local], dtype=torch.int32, device=torch.device("cuda", my_dev))
     dist.all_reduce(t, op=dist.ReduceOp.MIN, group=group)
     return bool(t.item() == 1)
 

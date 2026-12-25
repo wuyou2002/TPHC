@@ -274,6 +274,7 @@ class TwoMicrobatchTpSpRunner:
         self._dw_pre_buf = None
         self._dw_pr_buf = None
         self._prefill_w_folded = None
+        self._sync_sp_grads_cur = True
         self._kv_k = None
         self._kv_v = None
         self._kv_shape = None
@@ -919,6 +920,8 @@ class TwoMicrobatchTpSpRunner:
                         p.grad = v
 
     def _launch_sp_bucket(self, trigger_l: int, cs: torch.cuda.Stream, sp_s: torch.cuda.Stream, pending: list):
+        if not self._sync_sp_grads_cur:
+            return
         bi = self._sp_trigger_to_bucket.get(trigger_l)
         if bi is None or self._sp_bucket_bufs is None:
             return
@@ -1663,15 +1666,30 @@ class TwoMicrobatchTpSpRunner:
             return total_loss.detach(), full_logits
         return total_loss.item(), full_logits
 
-    def forward_backward(self, input_ids: torch.Tensor, labels: torch.Tensor, return_logits: bool = False):
+    def forward_backward(
+        self,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        return_logits: bool = False,
+        sync_sp_grads: bool = True,
+    ):
         """Runs exact 2-microbatch ping-pong forward + backward and returns
-        (total_loss_float, full_logits_or_None)."""
+        (total_loss_float_or_tensor, full_logits_or_None).
+        Set sync_sp_grads=False on intermediate gradient-accumulation micro-steps
+        and sync_sp_grads=True on the final micro-step before optimizer.step()."""
         if input_ids.shape[0] < 2 or input_ids.shape[0] % 2 != 0:
             raise ValueError(f"two_mb_overlap requires even batch_size >= 2, got {input_ids.shape[0]}")
-        if self.is_sparse:
-            return self._forward_backward_sparse(input_ids, labels, return_logits=return_logits)
-        if self.is_tphc4_inplace:
-            return self._forward_backward_tphc4_inplace(input_ids, labels, return_logits=return_logits)
+        self._sync_sp_grads_cur = bool(sync_sp_grads)
+        try:
+            if self.is_sparse:
+                return self._forward_backward_sparse(input_ids, labels, return_logits=return_logits)
+            if self.is_tphc4_inplace:
+                return self._forward_backward_tphc4_inplace(input_ids, labels, return_logits=return_logits)
+            return self._forward_backward_dense_body(input_ids, labels, return_logits=return_logits)
+        finally:
+            self._sync_sp_grads_cur = True
+
+    def _forward_backward_dense_body(self, input_ids: torch.Tensor, labels: torch.Tensor, return_logits: bool = False):
 
         cs = torch.cuda.current_stream()
         ms = self.comm_stream
